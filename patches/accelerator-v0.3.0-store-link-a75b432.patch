@@ -1,0 +1,1000 @@
+From a75b432568efd2f3fef78c900e7ab66dff1ab3f3 Mon Sep 17 00:00:00 2001
+From: novahe <heqianfly@gmail.com>
+Date: Thu, 24 Dec 2026 20:14:23 +0800
+Subject: [PATCH] fix(store): publish staged filesystem objects with hard links
+ and repair by rename
+
+Use exclusive hard-link publication for verified shared filesystem uploads. Deduplicate same-size conflicts and reserve rename for size repairs. Keep direct writes as the default.
+---
+ app/store/run.go                   |   2 +-
+ cmd/store-ctl/backend.go           |   5 +-
+ pkg/store/config/config.go         |   6 +
+ pkg/store/config/config_test.go    |  13 +
+ pkg/store/fs/admin.go              |   3 +-
+ pkg/store/fs/atomic_rename_test.go | 425 +++++++++++++++++++++++++++++
+ pkg/store/fs/fs.go                 | 167 ++++++++++--
+ pkg/store/server/server.go         |  28 +-
+ pkg/store/server/server_test.go    |  47 ++++
+ pkg/store/store.go                 |   9 +-
+ 10 files changed, 671 insertions(+), 34 deletions(-)
+ create mode 100644 pkg/store/fs/atomic_rename_test.go
+
+diff --git a/app/store/run.go b/app/store/run.go
+index 98688e0651314337b3dbbf0b2b5be1e8a91c9a06..bfb4f07363d5ce6d4f60100221767f30edcebb57 100644
+--- a/app/store/run.go
++++ b/app/store/run.go
+@@ -268,7 +268,7 @@ func canceledLeaves(err error) bool {
+ 
+ func openBackend(ctx context.Context, cfg Config, credentials CredentialsProvider) (storeserver.Backend, func() error, error) {
+ 	if cfg.Backend == "fs" {
+-		b, err := storefs.New(storefs.Config{Root: cfg.FS.Root, DirectIO: cfg.FS.DirectIO})
++		b, err := storefs.New(storefs.Config{Root: cfg.FS.Root, DirectIO: cfg.FS.DirectIO, AtomicRename: cfg.FS.AtomicRename})
+ 		return b, nopClose, err
+ 	}
+ 	c, err := sdkclient.New(ctx, sdkclient.Config{Endpoint: cfg.S3.Endpoint, Region: cfg.S3.Region, Bucket: cfg.S3.Bucket, PathStyle: cfg.S3PathStyle(), AccessKey: cfg.S3.AccessKey, SecretKey: cfg.S3.SecretKey, Credentials: credentials, TLS: sdkclient.TLSConfig{CACert: tlsCACert(cfg.S3.TLS), InsecureSkipVerify: tlsInsecure(cfg.S3.TLS)}})
+diff --git a/cmd/store-ctl/backend.go b/cmd/store-ctl/backend.go
+index d4723138118a7575b9f9012c6d260981eb071ad4..5c3a41e10686d8957f209dace115e7bedf41058e 100755
+--- a/cmd/store-ctl/backend.go
++++ b/cmd/store-ctl/backend.go
+@@ -21,8 +21,9 @@ type adminStore interface {
+ // openFSStore opens an existing filesystem object-data root.
+ func openFSStore(cfg *Config) (*fs.Store, error) {
+ 	return fs.New(fs.Config{
+-		Root:     cfg.FS.Root,
+-		DirectIO: cfg.FS.DirectIO,
++		AtomicRename: cfg.FS.AtomicRename,
++		Root:         cfg.FS.Root,
++		DirectIO:     cfg.FS.DirectIO,
+ 	})
+ }
+ 
+diff --git a/pkg/store/config/config.go b/pkg/store/config/config.go
+index d45ba8715d21919b60891dfe5bea645273b24295..e73648b5d2c00d670223a9d8558af8561eefe2be 100755
+--- a/pkg/store/config/config.go
++++ b/pkg/store/config/config.go
+@@ -111,6 +111,9 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error {
+ 
+ // FSConfig is the filesystem backend's parameter set.
+ type FSConfig struct {
++	// AtomicRename requires hard links for publication and rename for size repairs.
++	AtomicRename bool `yaml:"atomic_rename,omitempty"`
++
+ 	// Root is the on-disk directory that holds the store. It must
+ 	// exist before the filesystem object backend can be opened.
+ 	Root string `yaml:"root"`
+@@ -452,6 +455,9 @@ func (c *Config) normalizeSelected(requireListen, expandEnvironment, generations
+ 
+ 	switch c.Backend {
+ 	case "fs":
++		if c.FS.AtomicRename && c.FS.VerifyContentKey != nil && !*c.FS.VerifyContentKey {
++			return fmt.Errorf("store-ctl: fs.atomic_rename requires fs.verify_content_key")
++		}
+ 		if c.FS.Root == "" {
+ 			return fmt.Errorf("store-ctl: fs.root is required for backend=fs")
+ 		}
+diff --git a/pkg/store/config/config_test.go b/pkg/store/config/config_test.go
+index 67f84a3c9ed02dcee0ad338269c86fcefd2adbd3..ea920fdb4ff14ce8ef9d63086bda1b7f4fae9d02 100644
+--- a/pkg/store/config/config_test.go
++++ b/pkg/store/config/config_test.go
+@@ -84,3 +84,16 @@ func TestGenerationRefreshValidation(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestAtomicRenameRequiresVerification(t *testing.T) {
++	_, err := LoadConfig(writeConfig(t, `
++backend: fs
++fs:
++  root: /store
++  atomic_rename: true
++  verify_content_key: false
++`), false)
++	if err == nil || !strings.Contains(err.Error(), "fs.atomic_rename requires fs.verify_content_key") {
++		t.Fatalf("unexpected error: %v", err)
++	}
++}
+diff --git a/pkg/store/fs/admin.go b/pkg/store/fs/admin.go
+index fbbe48e41fb7dba1289d91d42d237ebe5c6295db..94029783e5bbafe5dc99b25e5ebd101a5129c8d7 100755
+--- a/pkg/store/fs/admin.go
++++ b/pkg/store/fs/admin.go
+@@ -6,6 +6,7 @@ import (
+ 	"io/fs"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 
+ 	"github.com/kuasar-sandbox/accelerator/pkg/store"
+ )
+@@ -61,7 +62,7 @@ func (s *Store) GenerationStats(ctx context.Context, generation store.Generation
+ 				}
+ 				return err
+ 			}
+-			if entry.Type().IsRegular() {
++			if entry.Type().IsRegular() && !strings.HasPrefix(entry.Name(), stagingPrefix) {
+ 				count++
+ 			}
+ 			return nil
+diff --git a/pkg/store/fs/atomic_rename_test.go b/pkg/store/fs/atomic_rename_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d316e14ae63615d43c7f5560aa9c108a2ac4c60
+--- /dev/null
++++ b/pkg/store/fs/atomic_rename_test.go
+@@ -0,0 +1,425 @@
++package fs
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/kuasar-sandbox/accelerator/pkg/store"
++)
++
++func TestAtomicRename(t *testing.T) {
++	root := t.TempDir()
++	s, err := New(Config{Root: root, AtomicRename: true})
++	check := func(err error) {
++		t.Helper()
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	check(err)
++	b := []byte("complete")
++	k := contentKey(b)
++	const part = store.PartitionChunk
++	path := s.objectPath(part, testGeneration, k)
++	open := func() store.PutHandle {
++		t.Helper()
++		h, e := s.OpenPut(testGeneration, part, k, int64Pointer(int64(len(b))))
++		check(e)
++		_, e = h.Write(b)
++		check(e)
++		return h
++	}
++	expect := func(want []byte) {
++		t.Helper()
++		got, e := os.ReadFile(path)
++		check(e)
++		if !bytes.Equal(got, want) {
++			t.Fatalf("got %q want %q", got, want)
++		}
++	}
++	first := open()
++	if _, e := os.Stat(path); !os.IsNotExist(e) {
++		t.Fatalf("premature visibility: %v", e)
++	}
++	check(first.Abort())
++	check(os.WriteFile(path, b[:2], 0644))
++	a, c, d, f := open(), open(), open(), open()
++	expect(b[:2])
++	stats, e := s.GenerationStats(context.Background(), testGeneration)
++	check(e)
++	if stats[part] != 1 {
++		t.Fatal(stats)
++	}
++	for i, h := range []store.PutHandle{a, c} {
++		fresh, e := h.Commit(k, k)
++		check(e)
++		if fresh != (i == 0) {
++			t.Fatalf("writer %d: fresh=%v", i, fresh)
++		}
++		expect(b)
++	}
++	check(d.Abort())
++	if _, e := f.Commit(k, store.ContentKey{}); !errors.Is(e, ErrKeyMismatch) {
++		t.Fatal(e)
++	}
++	expect(b)
++	fresh, e := open().Commit(k, k)
++	check(e)
++	if fresh {
++		t.Fatal("expected dedup")
++	}
++	files, e := os.ReadDir(filepath.Dir(path))
++	check(e)
++	if len(files) != 1 {
++		t.Fatal(files)
++	}
++}
++
++func TestAtomicConflictUsesWrittenSizeWithoutReadingWinner(t *testing.T) {
++	s, err := New(Config{Root: t.TempDir(), AtomicRename: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := []byte("correct")
++	k := contentKey(b)
++	h, err := s.OpenPut(testGeneration, store.PartitionChunk, k, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = h.Write(b); err != nil {
++		t.Fatal(err)
++	}
++	path := s.objectPath(store.PartitionChunk, testGeneration, k)
++	if err = os.WriteFile(path, []byte("corrupt"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	if fresh, err := h.Commit(k, k); fresh || err != nil {
++		t.Fatalf("fresh=%v err=%v", fresh, err)
++	}
++	if got, err := os.ReadFile(path); err != nil || string(got) != "corrupt" {
++		t.Fatalf("existing file changed: %q err=%v", got, err)
++	}
++	files, err := os.ReadDir(filepath.Dir(path))
++	if err != nil || len(files) != 1 || files[0].Name() != filepath.Base(path) {
++		t.Fatalf("files=%v err=%v", files, err)
++	}
++}
++
++func stagedObject(t *testing.T, s *Store) *PutHandle {
++	t.Helper()
++	b := []byte("complete")
++	h, err := s.OpenPut(testGeneration, store.PartitionChunk, contentKey(b), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = h.Write(b); err != nil {
++		t.Fatal(err)
++	}
++	return h.(*PutHandle)
++}
++
++func atomicStore(t *testing.T) *Store {
++	t.Helper()
++	s, err := New(Config{Root: t.TempDir(), AtomicRename: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return s
++}
++
++func checkPublished(t *testing.T, h *PutHandle) {
++	t.Helper()
++	got, err := os.ReadFile(h.finalPath)
++	if err != nil || contentKey(got) != h.key {
++		t.Fatalf("published content %q: %v", got, err)
++	}
++	files, err := os.ReadDir(filepath.Dir(h.finalPath))
++	if err != nil || len(files) != 1 {
++		t.Fatalf("files=%v err=%v", files, err)
++	}
++}
++
++func TestAtomicRenameConcurrentCommit(t *testing.T) {
++	s := atomicStore(t)
++	handles := []*PutHandle{stagedObject(t, s), stagedObject(t, s)}
++	ready := make(chan struct{}, 2)
++	release := make(chan struct{})
++	s.ops.link = func(from, to string) error {
++		ready <- struct{}{}
++		<-release
++		return os.Link(from, to)
++	}
++	type result struct {
++		fresh bool
++		err   error
++	}
++	results := make(chan result, 2)
++	for _, h := range handles {
++		go func() { fresh, err := h.Commit(h.key, h.key); results <- result{fresh, err} }()
++	}
++	// Both writers must reach the link operation.
++	timeout := time.After(5 * time.Second)
++	for range handles {
++		select {
++		case <-ready:
++		case <-timeout:
++			close(release)
++			t.Fatal("writers did not reach link")
++		}
++	}
++	close(release)
++	count := 0
++	for range handles {
++		r := <-results
++		if r.err != nil {
++			t.Fatal(r.err)
++		}
++		if r.fresh {
++			count++
++		}
++	}
++	if count != 1 {
++		t.Fatalf("expected a single winner, got %d", count)
++	}
++	checkPublished(t, handles[0])
++}
++
++func TestAtomicRenameReplacedStage(t *testing.T) {
++	s := atomicStore(t)
++	h := stagedObject(t, s)
++	if err := os.Remove(h.uploadPath); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(h.uploadPath, []byte("replaced"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	if fresh, err := h.Commit(h.key, h.key); fresh || err == nil {
++		t.Fatalf("fresh=%v err=%v", fresh, err)
++	}
++	if _, err := os.Stat(h.finalPath); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("unexpected final path: %v", err)
++	}
++	if b, err := os.ReadFile(h.uploadPath); err != nil || string(b) != "replaced" {
++		t.Fatalf("replacement %q: %v", b, err)
++	}
++}
++
++func TestAtomicRenameAmbiguousResult(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		renameErr error
++		winner    string
++		syncErr   error
++		wantErr   error
++	}{
++		{"success", nil, "complete", nil, nil},
++		{"lost-reply", syscall.ENOENT, "complete", nil, nil},
++		{"stale", syscall.ESTALE, "complete", nil, nil},
++		{"exists", syscall.EEXIST, "complete", nil, nil},
++		{"missing", syscall.ENOENT, "", nil, syscall.ENOENT},
++		{"short", syscall.ESTALE, "short", nil, syscall.ESTALE},
++		{"io-error", syscall.EIO, "complete", nil, syscall.EIO},
++		{"sync-failure", nil, "complete", syscall.EIO, syscall.EIO},
++		{"recovered-sync-failure", syscall.ENOENT, "complete", syscall.EIO, syscall.EIO},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := atomicStore(t)
++			h := stagedObject(t, s)
++			if err := os.WriteFile(h.finalPath, []byte("bad"), 0644); err != nil {
++				t.Fatal(err)
++			}
++			s.ops.rename = func(from, to string) error {
++				if tc.winner == "" {
++					if err := os.Remove(to); err != nil {
++						t.Fatal(err)
++					}
++				}
++				if tc.renameErr == nil || tc.renameErr == syscall.ENOENT && tc.winner != "" {
++					if err := os.Rename(from, to); err != nil {
++						t.Fatal(err)
++					}
++				} else if tc.winner != "" {
++					if err := os.WriteFile(to, []byte(tc.winner), 0644); err != nil {
++						t.Fatal(err)
++					}
++				}
++				return tc.renameErr
++			}
++			syncs := 0
++			s.ops.syncDir = func(dir string) error {
++				syncs++
++				if dir != filepath.Dir(h.finalPath) {
++					t.Fatalf("sync wrong directory %s", dir)
++				}
++				if tc.syncErr != nil {
++					return tc.syncErr
++				}
++				return syncDirectory(dir)
++			}
++			fresh, err := h.Commit(h.key, h.key)
++			if fresh != (tc.renameErr == nil && tc.syncErr == nil) || !errors.Is(err, tc.wantErr) {
++				t.Fatalf("fresh=%v err=%v", fresh, err)
++			}
++			wantSyncs := 0
++			if tc.winner == "complete" && tc.renameErr != syscall.EIO {
++				wantSyncs = 1
++			}
++			if syncs != wantSyncs {
++				t.Fatalf("syncs=%d want %d", syncs, wantSyncs)
++			}
++			if tc.winner == "complete" {
++				checkPublished(t, h)
++			}
++		})
++	}
++}
++
++func TestLinkReplay(t *testing.T) {
++	s := atomicStore(t)
++	h := stagedObject(t, s)
++	s.ops.link = func(from, to string) error {
++		if err := os.Link(from, to); err != nil {
++			t.Fatal(err)
++		}
++		return syscall.EEXIST
++	}
++	synced := false
++	s.ops.syncDir = func(string) error { synced = true; return nil }
++	if fresh, err := h.Commit(h.key, h.key); fresh || err != nil || !synced {
++		t.Fatalf("fresh=%v err=%v synced=%v", fresh, err, synced)
++	}
++	checkPublished(t, h)
++}
++
++func TestLinkPublicationFailures(t *testing.T) {
++	for _, tc := range []struct {
++		name             string
++		linkErr, syncErr error
++	}{
++		{"unsupported", syscall.EOPNOTSUPP, nil},
++		{"unconfirmed", syscall.EEXIST, nil},
++		{"directory-sync", nil, syscall.EIO},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := atomicStore(t)
++			h := stagedObject(t, s)
++			s.ops.rename = func(string, string) error { t.Fatal("unexpected repair"); return nil }
++			if tc.linkErr != nil {
++				s.ops.link = func(string, string) error { return tc.linkErr }
++			}
++			s.ops.syncDir = func(string) error { return tc.syncErr }
++			want := tc.linkErr
++			if want == nil {
++				want = tc.syncErr
++			}
++			if fresh, err := h.Commit(h.key, h.key); fresh || !errors.Is(err, want) {
++				t.Fatalf("fresh=%v err=%v", fresh, err)
++			}
++			if tc.linkErr == nil {
++				checkPublished(t, h)
++				return
++			}
++			entries, err := os.ReadDir(filepath.Dir(h.finalPath))
++			if err != nil || len(entries) != 0 {
++				t.Fatalf("entries=%v err=%v", entries, err)
++			}
++		})
++	}
++}
++
++// Repairs use rename, so simultaneous repairs can both be new writes.
++// Force both through the last check before allowing either to publish.
++func TestAtomicRenameConcurrentRepair(t *testing.T) {
++	s := atomicStore(t)
++	a, b := stagedObject(t, s), stagedObject(t, s)
++	if err := os.WriteFile(a.finalPath, []byte("x"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	ready := make(chan struct{}, 2)
++	release := make(chan struct{})
++	s.ops.rename = func(from, to string) error {
++		ready <- struct{}{}
++		<-release
++		return os.Rename(from, to)
++	}
++	var wg sync.WaitGroup
++	for _, h := range []*PutHandle{a, b} {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if fresh, err := h.Commit(h.key, h.key); !fresh || err != nil {
++				t.Errorf("repair fresh=%v err=%v", fresh, err)
++			}
++		}()
++	}
++	timeout := time.After(5 * time.Second)
++	for range 2 {
++		select {
++		case <-ready:
++		case <-timeout:
++			close(release)
++			wg.Wait()
++			t.Fatal("repairs did not reach rename")
++		}
++	}
++	close(release)
++	wg.Wait()
++	checkPublished(t, a)
++}
++
++func TestAtomicRenameRepairRecheck(t *testing.T) {
++	s := atomicStore(t)
++	a, b := stagedObject(t, s), stagedObject(t, s)
++	if err := os.WriteFile(a.finalPath, []byte("x"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	s.ops.lstat = func(path string) (os.FileInfo, error) {
++		info, err := os.Lstat(path)
++		if path == a.finalPath {
++			s.ops.lstat = os.Lstat
++			if fresh, e := b.Commit(b.key, b.key); !fresh || e != nil {
++				t.Fatalf("first repair fresh=%v err=%v", fresh, e)
++			}
++		}
++		return info, err
++	}
++	if fresh, err := a.Commit(a.key, a.key); fresh || err != nil {
++		t.Fatalf("late repair fresh=%v err=%v", fresh, err)
++	}
++	checkPublished(t, a)
++	st, err := os.Stat(a.finalPath)
++	if err != nil || !os.SameFile(st, b.identity) {
++		t.Fatalf("winner replaced: %v", err)
++	}
++}
++
++func TestLinkCleanupFailure(t *testing.T) {
++	for _, failSync := range []bool{false, true} {
++		s := atomicStore(t)
++		h := stagedObject(t, s)
++		s.ops.remove = func(string) error { return syscall.EACCES }
++		synced := false
++		s.ops.syncDir = func(dir string) error {
++			synced = true
++			if failSync {
++				return syscall.EIO
++			}
++			return syncDirectory(dir)
++		}
++		fresh, err := h.Commit(h.key, h.key)
++		if !synced || fresh == failSync || (failSync && !errors.Is(err, syscall.EIO)) || (!failSync && err != nil) {
++			t.Fatalf("failSync=%v fresh=%v synced=%v err=%v", failSync, fresh, synced, err)
++		}
++		if err := os.Remove(h.uploadPath); err != nil {
++			t.Fatal(err)
++		}
++		checkPublished(t, h)
++	}
++}
+diff --git a/pkg/store/fs/fs.go b/pkg/store/fs/fs.go
+index 5084e435dd0790ef23ec31afb11a71a8d9e4c155..5d985227224dd73f3deac4a4cecc731254df33d7 100755
+--- a/pkg/store/fs/fs.go
++++ b/pkg/store/fs/fs.go
+@@ -4,20 +4,23 @@
+ //
+ //	{root}/{partition}/{generation}/{hex[:2]}/{hex[2:4]}/{hex}
+ //
+-// OpenPut writes that final path directly with create-exclusive semantics.
+-// There is no upload staging directory and Commit never renames an object.
++// AtomicRename publishes staged files by hard link and repairs size mismatches
++// by rename. The default writes directly.
+ package fs
+ 
+ import (
+ 	"context"
++	"crypto/rand"
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+ 	"io/fs"
++	"log/slog"
+ 	"math"
+ 	"os"
+ 	"path/filepath"
++	"syscall"
+ 
+ 	"github.com/kuasar-sandbox/accelerator/pkg/store"
+ )
+@@ -37,8 +40,9 @@ var (
+ // Config controls the filesystem data plane. Generation metadata is managed
+ // independently by store-ctl's configured generation source.
+ type Config struct {
+-	Root     string
+-	DirectIO bool
++	AtomicRename bool
++	Root         string
++	DirectIO     bool
+ }
+ 
+ type ownedFile interface {
+@@ -49,6 +53,9 @@ type ownedFile interface {
+ }
+ 
+ type fileOps struct {
++	link          func(string, string) error
++	rename        func(string, string) error
++	syncDir       func(string) error
+ 	lstat         func(string) (os.FileInfo, error)
+ 	remove        func(string) error
+ 	mkdirAll      func(string, os.FileMode) error
+@@ -59,9 +66,10 @@ type fileOps struct {
+ // per Store (never global) so concurrency tests can force narrow pathname
+ // races without serialising production operations.
+ type Store struct {
+-	root     string
+-	directIO bool
+-	ops      fileOps
++	atomicRename bool
++	root         string
++	directIO     bool
++	ops          fileOps
+ 
+ 	beforeMismatchRemove func(string)
+ 	beforeExclusiveOpen  func(string)
+@@ -81,9 +89,13 @@ func New(cfg Config) (*Store, error) {
+ 		return nil, fmt.Errorf("fs: root %s is not a directory", cfg.Root)
+ 	}
+ 	return &Store{
+-		root:     cfg.Root,
+-		directIO: cfg.DirectIO,
++		atomicRename: cfg.AtomicRename,
++		root:         cfg.Root,
++		directIO:     cfg.DirectIO,
+ 		ops: fileOps{
++			link:     os.Link,
++			rename:   os.Rename,
++			syncDir:  syncDirectory,
+ 			lstat:    os.Lstat,
+ 			remove:   os.Remove,
+ 			mkdirAll: os.MkdirAll,
+@@ -199,7 +211,7 @@ func (s *Store) inspectTarget(path string, expected sizeExpectation) (os.FileInf
+ 
+ // OpenPut binds generation, partition, key, and a copied expected size. It
+ // either returns a no-op handle for an already-valid target or creates the
+-// final file with O_EXCL and records its identity.
++// upload file with O_EXCL and records its identity.
+ func (s *Store) OpenPut(generation store.Generation, partition store.Partition, key store.ContentKey, expectedSize *int64) (store.PutHandle, error) {
+ 	if err := validateGeneration(generation); err != nil {
+ 		return nil, err
+@@ -221,7 +233,12 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition,
+ 		if exists && valid {
+ 			return &noopPutHandle{key: key, expected: expected}, nil
+ 		}
+-		if exists { // regular file with a confirmed size mismatch
++		uploadPath := finalPath
++		if s.atomicRename {
++			// NFSv3 rename replaces an existing target. Never unlink a concurrent
++			// publisher or expose a partial file, even when repairing a short object.
++			uploadPath = filepath.Join(filepath.Dir(finalPath), stagingPrefix+rand.Text())
++		} else if exists { // regular file with a confirmed size mismatch
+ 			if s.beforeMismatchRemove != nil {
+ 				s.beforeMismatchRemove(finalPath)
+ 			}
+@@ -246,7 +263,7 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition,
+ 		if s.beforeExclusiveOpen != nil {
+ 			s.beforeExclusiveOpen(finalPath)
+ 		}
+-		f, err := s.ops.openExclusive(finalPath, 0o644)
++		f, err := s.ops.openExclusive(uploadPath, 0o644)
+ 		if err != nil {
+ 			if errors.Is(err, fs.ErrExist) {
+ 				if s.afterExclusiveEEXIST != nil {
+@@ -254,25 +271,26 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition,
+ 				}
+ 				continue
+ 			}
+-			return nil, fmt.Errorf("fs: create final object %s: %w", finalPath, err)
++			return nil, fmt.Errorf("fs: create upload %s: %w", uploadPath, err)
+ 		}
+ 		identity, err := f.Stat()
+ 		if err != nil {
+ 			_ = f.Close()
+-			// Without an fd identity we cannot prove that finalPath still
++			// Without an fd identity we cannot prove that uploadPath still
+ 			// names the file created above. Leave any pathname cleanup to a
+-			// later size-aware Put instead of risking another writer's file.
+-			return nil, fmt.Errorf("fs: stat created object %s: %w", finalPath, err)
++			// later cleanup instead of risking another writer's file.
++			return nil, fmt.Errorf("fs: stat created object %s: %w", uploadPath, err)
+ 		}
+ 		if !identity.Mode().IsRegular() {
+ 			_ = f.Close()
+-			cleanupErr := s.removeIfSame(finalPath, identity)
+-			return nil, errors.Join(fmt.Errorf("fs: created object %s is not regular", finalPath), cleanupErr)
++			cleanupErr := s.removeIfSame(uploadPath, identity)
++			return nil, errors.Join(fmt.Errorf("fs: created object %s is not regular", uploadPath), cleanupErr)
+ 		}
+ 		return &PutHandle{
+ 			store:      s,
+ 			file:       f,
+ 			finalPath:  finalPath,
++			uploadPath: uploadPath,
+ 			identity:   identity,
+ 			generation: generation,
+ 			partition:  partition,
+@@ -282,11 +300,14 @@ func (s *Store) OpenPut(generation store.Generation, partition store.Partition,
+ 	}
+ }
+ 
+-// PutHandle writes directly to the final object inode.
++const stagingPrefix = ".store-put-"
++
++// PutHandle owns only uploadPath until publication.
+ type PutHandle struct {
+ 	store      *Store
+ 	file       ownedFile
+ 	finalPath  string
++	uploadPath string
+ 	identity   os.FileInfo
+ 	generation store.Generation
+ 	partition  store.Partition
+@@ -333,8 +354,83 @@ func (h *PutHandle) Commit(key store.ContentKey, verifyDigest store.ContentKey)
+ 		return false, h.fail(fmt.Errorf("fs: close final object: %w", err))
+ 	}
+ 	h.file = nil
+-	if err := syncDirectory(filepath.Dir(h.finalPath)); err != nil {
+-		return false, h.fail(fmt.Errorf("fs: sync object parent: %w", err))
++	if h.store.atomicRename {
++		// Catch a removed or replaced staging file. This check cannot
++		// prevent a substitution between Lstat and Link.
++		current, err := h.store.ops.lstat(h.uploadPath)
++		if err != nil {
++			return false, h.fail(fmt.Errorf("fs: inspect staged object: %w", err))
++		}
++		if !os.SameFile(h.identity, current) {
++			return false, h.fail(errors.New("fs: staged object was replaced"))
++		}
++		// Publish without replacing an existing name. Only repair a
++		// confirmed regular object with the wrong length via rename.
++		linkErr := h.store.ops.link(h.uploadPath, h.finalPath)
++		if linkErr == nil {
++			// The final name already exists. A leftover staging link is
++			// recoverable, but a failed durability barrier is not.
++			if err := h.removeOwned(); err != nil {
++				slog.Warn("fs: published object but failed to remove staging link",
++					"path", h.uploadPath, "error", err)
++			}
++			if err := h.syncParent(); err != nil {
++				return false, err
++			}
++			return true, nil
++		}
++		if !errors.Is(linkErr, fs.ErrExist) && !errors.Is(linkErr, fs.ErrNotExist) && !errors.Is(linkErr, syscall.ESTALE) {
++			return false, h.fail(fmt.Errorf("fs: link object: %w", linkErr))
++		}
++		target, exists, valid, err := h.store.inspectTarget(h.finalPath, sizeExpectation{set: true, value: h.written})
++		if err != nil {
++			return false, h.fail(err)
++		}
++		if valid {
++			// A replayed LINK can report EEXIST after our own success.
++			if os.SameFile(h.identity, target) {
++				if err := h.syncParent(); err != nil {
++					return false, h.fail(err)
++				}
++			}
++			return h.acceptConflict()
++		}
++		if !exists || !errors.Is(linkErr, fs.ErrExist) {
++			return false, h.fail(fmt.Errorf("fs: unconfirmed link: %w", linkErr))
++		}
++		current, err = h.store.ops.lstat(h.uploadPath)
++		if err != nil {
++			return false, h.fail(err)
++		}
++		if !os.SameFile(h.identity, current) {
++			return false, h.fail(errors.New("fs: staged object replaced before repair"))
++		}
++		// Another writer may have repaired the short object while we
++		// checked our staging inode. Two repairs can still pass this
++		// check together and both publish verified content via rename.
++		if repaired, err := h.matchingPublication(); err != nil {
++			return false, h.fail(err)
++		} else if repaired {
++			return h.acceptConflict()
++		}
++		if err := h.store.ops.rename(h.uploadPath, h.finalPath); err != nil {
++			if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESTALE) {
++				if matched, checkErr := h.matchingPublication(); checkErr == nil && matched {
++					// A lost rename reply can make our own publication look
++					// like a competing one. Apply the same durability barrier.
++					if syncErr := h.syncParent(); syncErr != nil {
++						return false, h.fail(syncErr)
++					}
++					return h.acceptConflict()
++				}
++			}
++			return false, h.fail(fmt.Errorf("fs: publish object: %w", err))
++		}
++		// A directory sync failure must never roll back a published name.
++		h.uploadPath = ""
++	}
++	if err := h.syncParent(); err != nil {
++		return false, h.fail(err)
+ 	}
+ 
+ 	// Completion belongs to this upload, not to a read-after-write observation
+@@ -344,6 +440,28 @@ func (h *PutHandle) Commit(key store.ContentKey, verifyDigest store.ContentKey)
+ 	return true, nil
+ }
+ 
++func (h *PutHandle) syncParent() error {
++	if err := h.store.ops.syncDir(filepath.Dir(h.finalPath)); err != nil {
++		return fmt.Errorf("fs: sync object parent: %w", err)
++	}
++	return nil
++}
++
++// Match OpenPut's size-based deduplication without reading the winner.
++// The incoming upload has already passed digest and length validation.
++func (h *PutHandle) matchingPublication() (bool, error) {
++	_, _, valid, err := h.store.inspectTarget(h.finalPath, sizeExpectation{set: true, value: h.written})
++	return valid, err
++}
++
++func (h *PutHandle) acceptConflict() (bool, error) {
++	cleanupErr := h.removeOwned()
++	slog.Warn("fs: concurrent upload found a same-size object",
++		"generation", h.generation, "partition", h.partition,
++		"key", hex.EncodeToString(h.key[:]), "size", h.written, "cleanup_error", cleanupErr)
++	return false, nil
++}
++
+ func (h *PutHandle) fail(primary error) error {
+ 	var cleanup []error
+ 	if h.file != nil {
+@@ -359,8 +477,11 @@ func (h *PutHandle) fail(primary error) error {
+ }
+ 
+ func (h *PutHandle) removeOwned() error {
+-	if err := h.store.removeIfSame(h.finalPath, h.identity); err != nil {
+-		return fmt.Errorf("fs: remove owned path %s: %w", h.finalPath, err)
++	if h.uploadPath == "" {
++		return nil
++	}
++	if err := h.store.removeIfSame(h.uploadPath, h.identity); err != nil {
++		return fmt.Errorf("fs: remove owned path %s: %w", h.uploadPath, err)
+ 	}
+ 	return nil
+ }
+diff --git a/pkg/store/server/server.go b/pkg/store/server/server.go
+index 90f508110d4cddb09baf5d3cc36c250697127be4..b0fe4d267c7057c2b2882c83fb43839cc1cfe753 100755
+--- a/pkg/store/server/server.go
++++ b/pkg/store/server/server.go
+@@ -8,6 +8,7 @@ import (
+ 	"hash"
+ 	"io"
+ 	"math"
++	"syscall"
+ 	"time"
+ 
+ 	"google.golang.org/grpc/codes"
+@@ -224,7 +225,7 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
+ 	exists, err := s.backend.Exists(stream.Context(), generation, partition, key, expectedSize)
+ 	if err != nil {
+ 		s.stats.errN.Add(1)
+-		return status.Errorf(codes.Internal, "put: exists: %v", err)
++		return status.Errorf(storageErrorCode(err), "put: exists: %v", err)
+ 	}
+ 	if exists {
+ 		s.stats.putDedup.Add(1)
+@@ -235,7 +236,7 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
+ 	handle, err := s.backend.OpenPut(generation, partition, key, expectedSize)
+ 	if err != nil {
+ 		s.stats.errN.Add(1)
+-		return status.Errorf(codes.Internal, "open put: %v", err)
++		return status.Errorf(storageErrorCode(err), "open put: %v", err)
+ 	}
+ 	if contextual, ok := handle.(interface{ SetContext(context.Context) }); ok {
+ 		contextual.SetContext(stream.Context())
+@@ -282,7 +283,7 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
+ 		if err != nil {
+ 			s.stats.errN.Add(1)
+ 			_ = handle.Abort()
+-			return status.Errorf(codes.Internal, "put: write: %v", err)
++			return status.Errorf(storageErrorCode(err), "put: write: %v", err)
+ 		}
+ 		if n != len(data) {
+ 			s.stats.errN.Add(1)
+@@ -308,7 +309,13 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
+ 	isNew, err := handle.Commit(key, verifyDigest)
+ 	if err != nil {
+ 		s.stats.errN.Add(1)
+-		return status.Errorf(codes.InvalidArgument, "put: commit: %v", err)
++		code := storageErrorCode(err)
++		// Payload size was checked before Commit. A digest mismatch
++		// is a client error regardless of the backing store.
++		if verifyDigest != key {
++			code = codes.InvalidArgument
++		}
++		return status.Errorf(code, "put: commit: %v", err)
+ 	}
+ 	if isNew {
+ 		s.stats.putBytes.Add(uint64(nbytes))
+@@ -318,6 +325,19 @@ func (s *Server) Put(stream pb.Store_PutServer) error {
+ 	return stream.SendAndClose(&pb.PutResponse{IsNew: isNew})
+ }
+ 
++func storageErrorCode(err error) codes.Code {
++	switch {
++	case errors.Is(err, syscall.EOPNOTSUPP):
++		return codes.FailedPrecondition
++	case errors.Is(err, syscall.ESTALE):
++		return codes.Unavailable
++	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
++		return codes.ResourceExhausted
++	default:
++		return codes.Internal
++	}
++}
++
+ func containsGeneration(generations []store.Generation, generation store.Generation) bool {
+ 	for _, g := range generations {
+ 		if g == generation {
+diff --git a/pkg/store/server/server_test.go b/pkg/store/server/server_test.go
+index 87f2c6c6781860ac670f8902c38a2d66d6de4865..6819a77261d09d15c361b441b6c65fa05912a681 100755
+--- a/pkg/store/server/server_test.go
++++ b/pkg/store/server/server_test.go
+@@ -8,8 +8,10 @@ import (
+ 	"io"
+ 	"math"
+ 	"net"
++	"os"
+ 	"reflect"
+ 	"sync/atomic"
++	"syscall"
+ 	"testing"
+ 
+ 	"google.golang.org/grpc"
+@@ -599,3 +601,48 @@ func TestGetObjectSnapshotsOnceAndSearchesNewestFirst(t *testing.T) {
+ 		t.Fatalf("lookup order = %v, want %v", backend.order, wantOrder)
+ 	}
+ }
++
++type failingCommitBackend struct {
++	Backend
++	err error
++}
++
++func (b failingCommitBackend) OpenPut(g store.Generation, p store.Partition, k store.ContentKey, size *int64) (store.PutHandle, error) {
++	h, err := b.Backend.OpenPut(g, p, k, size)
++	if err != nil {
++		return nil, err
++	}
++	return failingCommitHandle{h, b.err}, nil
++}
++
++type failingCommitHandle struct {
++	store.PutHandle
++	err error
++}
++
++func (h failingCommitHandle) Commit(store.ContentKey, store.ContentKey) (bool, error) {
++	_ = h.Abort()
++	return false, &os.LinkError{Op: "link", Old: "tmp", New: "final", Err: h.err}
++}
++
++func TestPutCommitStorageStatus(t *testing.T) {
++	for _, tc := range []struct {
++		err  error
++		code codes.Code
++	}{
++		{syscall.EOPNOTSUPP, codes.FailedPrecondition},
++		{syscall.ESTALE, codes.Unavailable},
++		{syscall.ENOSPC, codes.ResourceExhausted},
++		{syscall.EDQUOT, codes.ResourceExhausted},
++		{syscall.EIO, codes.Internal},
++	} {
++		t.Run(tc.err.Error(), func(t *testing.T) {
++			cli, _ := startBufconnServer(t, Options{Backend: failingCommitBackend{newFSStore(t, "G1"), tc.err}, VerifyKey: true})
++			data := []byte("payload")
++			_, err := streamPut(t, cli, pb.Partition_PARTITION_CHUNK, sha256.Sum256(data), data)
++			if status.Code(err) != tc.code {
++				t.Fatalf("got %v want %v", err, tc.code)
++			}
++		})
++	}
++}
+diff --git a/pkg/store/store.go b/pkg/store/store.go
+index dd4ec976b8cf168b6e89b544a21b774d70e3049e..5b6fcd951c1561bfd20f8b8abf30d1e5064b286c 100755
+--- a/pkg/store/store.go
++++ b/pkg/store/store.go
+@@ -106,9 +106,12 @@ type PutHandle interface {
+ 	// Commit closes the handle and verifies the streamed bytes against
+ 	// verifyDigest when the caller requested verification. Concrete
+ 	// handles also reject a key different from the key bound by OpenPut.
+-	// Returns isNew=false for a pre-upload dedup hit, or true when this
+-	// handle completed a new write. Success does not require an immediate
+-	// read-after-write confirmation or exclusive ownership of the final path.
++	// Returns isNew=false for deduplication before upload or at publication,
++	// including a recovered link or rename with an ambiguous outcome. A true result
++	// reports a completed write. Neither value measures bytes transferred.
++	// Concurrent repairs of a short object can both report true when
++	// both writers pass the last size check before either rename.
++	// Success does not imply exclusive ownership or immediate visibility.
+ 	Commit(key ContentKey, verifyDigest ContentKey) (isNew bool, err error)
+ 
+ 	// Abort discards buffered data or removes a directly written file
+-- 
+2.54.0
+
