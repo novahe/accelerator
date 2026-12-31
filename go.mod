@@ -12,7 +12,7 @@ require (
 	github.com/golang/protobuf v1.5.4
 	github.com/golang/snappy v1.0.0
 	github.com/google/go-containerregistry v0.20.6
-	github.com/klauspost/compress v1.18.0
+	github.com/klauspost/compress v1.20.4
 	github.com/klauspost/reedsolomon v1.13.3
 	github.com/kuasar-sandbox/go-erofs v0.0.0-20261014160540-827da6f90114
 	github.com/opencontainers/umoci v0.6.0
